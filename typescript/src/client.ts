@@ -51,7 +51,7 @@ export class Generect {
     this.headers = {
       Authorization: `Token ${apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": "generect-js/0.1.0",
+      "User-Agent": "generect-js/0.1.1",
     };
     this.timeoutMs = opts.timeoutMs ?? 300_000;
     this.maxRetries = opts.maxRetries ?? 3;

@@ -100,3 +100,15 @@ def test_wait_bulk_raises_on_error_status():
     g = make_client(handler)
     with pytest.raises(JobFailedError):
         g.enrich.wait_leads_bulk("j2", wait_timeout=5, poll_interval=0.0)
+
+
+def test_400_insufficient_funds_maps_to_insufficient_balance():
+    """Compat shim: pre-402-fix backends send 400 with the funds detail."""
+
+    def handler(request):
+        return httpx.Response(400, json={"status": "error", "status_code": 400,
+                                         "detail": "Insufficient funds in the account."})
+
+    g = make_client(handler)
+    with pytest.raises(InsufficientBalanceError):
+        g.email.find(lead_id="abc")

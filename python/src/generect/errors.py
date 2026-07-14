@@ -76,6 +76,14 @@ ERROR_BY_STATUS = {
 }
 
 
+_INSUFFICIENT_FUNDS_MARKER = "insufficient funds"
+
+
 def error_for(status_code: int, detail: Any, body: Optional[dict]) -> APIError:
+    # Compat shim: older backends surface an empty wallet as 400 with the
+    # "Insufficient funds in the account." detail (fixed to 402 server-side).
+    # Map both to InsufficientBalanceError so callers can rely on one type.
+    if status_code == 400 and isinstance(detail, str) and _INSUFFICIENT_FUNDS_MARKER in detail.lower():
+        return InsufficientBalanceError(status_code, detail, body)
     cls = ERROR_BY_STATUS.get(status_code, ServerError if status_code >= 500 else APIError)
     return cls(status_code, detail, body)
