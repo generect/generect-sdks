@@ -30,7 +30,14 @@ export class JobFailedError extends GenerectError {
 }
 export class JobTimeoutError extends GenerectError {}
 
+const INSUFFICIENT_FUNDS_MARKER = "insufficient funds";
+
 export function errorFor(status: number, detail: unknown, body: Record<string, unknown>): APIError {
+  // Compat shim: older backends surface an empty wallet as 400 with the
+  // "Insufficient funds in the account." detail (fixed to 402 server-side).
+  if (status === 400 && typeof detail === "string" && detail.toLowerCase().includes(INSUFFICIENT_FUNDS_MARKER)) {
+    return new InsufficientBalanceError(status, detail, body);
+  }
   const map: Record<number, new (s: number, d: unknown, b: Record<string, unknown>) => APIError> = {
     400: BadRequestError, 401: AuthenticationError, 402: InsufficientBalanceError,
     403: ForbiddenError, 404: NotFoundError, 429: RateLimitError,

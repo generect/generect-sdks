@@ -83,7 +83,7 @@ class Generect:
             timeout=httpx.Timeout(timeout, connect=10.0),
             headers={
                 "Authorization": f"Token {api_key}",
-                "User-Agent": "generect-python/0.1.0",
+                "User-Agent": "generect-python/0.1.1",
             },
             transport=transport,
         )

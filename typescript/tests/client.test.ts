@@ -79,3 +79,12 @@ describe("Generect client", () => {
     );
   });
 });
+
+describe("compat shim", () => {
+  it("maps 400 + insufficient-funds detail to InsufficientBalanceError", async () => {
+    const g = makeClient(() =>
+      json(400, { status: "error", status_code: 400, detail: "Insufficient funds in the account." }),
+    );
+    await expect(g.email.find({ lead_id: "abc" })).rejects.toBeInstanceOf(InsufficientBalanceError);
+  });
+});
