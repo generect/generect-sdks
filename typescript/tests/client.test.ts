@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { Generect, InsufficientBalanceError, JobFailedError, RateLimitError } from "../src/index.js";
+import { readFileSync } from "node:fs";
+import {
+  DEFAULT_TIMEOUT_MS,
+  Generect,
+  InsufficientBalanceError,
+  JobFailedError,
+  RateLimitError,
+  RequestTimeoutError,
+} from "../src/index.js";
+import { CLIENT_ID, VERSION } from "../src/version.js";
 
 type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -86,5 +95,77 @@ describe("compat shim", () => {
       json(400, { status: "error", status_code: 400, detail: "Insufficient funds in the account." }),
     );
     await expect(g.email.find({ lead_id: "abc" })).rejects.toBeInstanceOf(InsufficientBalanceError);
+  });
+});
+
+/* ── Timeouts (2026-09-19) ───────────────────────────────────────────────
+ *
+ * The old default gave up after 300s while the API keeps a request for up to
+ * 1200s, and a network failure — including that timeout — was retried. Both
+ * halves cost money: `/preview/leads/` has run p95 576s, so the client
+ * abandoned calls the API went on to finish and bill, then sent them again.
+ */
+describe("timeouts", () => {
+  it("waits as long as the API is willing to work, not 300s", async () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(1_200_000);
+    let seenSignal: AbortSignal | undefined;
+    const g = makeClient((_url, init) => {
+      seenSignal = init.signal as AbortSignal;
+      return json(200, { data: [] });
+    });
+    await g.search.databaseLeads({ job_titles: ["cto"] });
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("does not send a billable request again after giving up on it", async () => {
+    let calls = 0;
+    const g = makeClient(() => {
+      calls++;
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    });
+    await expect(g.search.realtimeLeads({ job_titles: ["cto"] })).rejects.toBeInstanceOf(
+      RequestTimeoutError,
+    );
+    expect(calls).toBe(1);
+  });
+
+  it("says what a timeout means for the bill", async () => {
+    const g = makeClient(() => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    });
+    await expect(g.preview.leads({ job_titles: ["cto"] })).rejects.toThrow(/charged when it completes|is charged/i);
+  });
+
+  it("still retries a connection that never reached the API", async () => {
+    let calls = 0;
+    const g = makeClient(() => {
+      if (++calls === 1) throw new TypeError("fetch failed");
+      return json(200, { data: [{ id: "x" }] });
+    });
+    const resp = await g.search.databaseLeads({ job_titles: ["cto"] });
+    expect(calls).toBe(2);
+    expect(resp.data).toBeTruthy();
+  });
+
+  it("tells the API which client it is", async () => {
+    let headers: Record<string, string> = {};
+    const g = makeClient((_url, init) => {
+      headers = init.headers as Record<string, string>;
+      return json(200, { data: [] });
+    });
+    await g.search.databaseLeads({ job_titles: ["cto"] });
+    expect(headers["X-Generect-Client"]).toBe(CLIENT_ID);
+    expect(headers["User-Agent"]).toBe(CLIENT_ID);
+  });
+});
+
+describe("version", () => {
+  it("matches package.json, so the User-Agent cannot go stale", async () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    expect(VERSION).toBe(pkg.version);
   });
 });

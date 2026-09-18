@@ -7,9 +7,21 @@
  * - Every response exposes its real USD cost via `meta.amount_charged`.
  */
 
-import { errorFor, JobFailedError, JobTimeoutError } from "./errors.js";
+import { errorFor, JobFailedError, JobTimeoutError, RequestTimeoutError } from "./errors.js";
+import { CLIENT_ID } from "./version.js";
 
 export const DEFAULT_BASE_URL = "https://api.generect.com/api/v1";
+
+/** Whole-request timeout, ms.
+ *
+ * Matched to how long the API itself will keep a request (its workers time out
+ * at 1200s), because the cost of giving up early is not a slow script — it is
+ * a bill. A billable operation that finishes server-side is charged whether or
+ * not the caller was still listening, and `/preview/leads/` alone has run
+ * p95 576s with a measured worst case of 819s. The old 300s default abandoned
+ * those calls and charged for them anyway.
+ */
+export const DEFAULT_TIMEOUT_MS = 1_200_000;
 
 export interface ApiResponse<T = unknown> {
   data?: T;
@@ -20,7 +32,7 @@ export interface ApiResponse<T = unknown> {
 export interface GenerectOptions {
   apiKey?: string;
   baseUrl?: string;
-  /** whole-request timeout, ms (realtime search can take up to ~300s) */
+  /** Whole-request timeout, ms. Defaults to `DEFAULT_TIMEOUT_MS`. */
   timeoutMs?: number;
   maxRetries?: number;
   backoffBaseMs?: number;
@@ -34,6 +46,14 @@ interface WaitOptions {
 }
 
 type Body = Record<string, unknown>;
+
+
+/** `AbortSignal.timeout` rejects with a DOMException named TimeoutError; some
+ *  runtimes surface a plain Error with the same name. Both mean "we stopped
+ *  listening", which is the case that must not be retried. */
+function isTimeout(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { name?: string }).name === "TimeoutError";
+}
 
 export class Generect {
   private baseUrl: string;
@@ -51,9 +71,12 @@ export class Generect {
     this.headers = {
       Authorization: `Token ${apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": "generect-js/0.1.1",
+      "User-Agent": CLIENT_ID,
+      // Which of Generect's own clients this is, so a charge in the ledger can
+      // be attributed to the SDK rather than to raw API traffic.
+      "X-Generect-Client": CLIENT_ID,
     };
-    this.timeoutMs = opts.timeoutMs ?? 300_000;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = opts.maxRetries ?? 3;
     this.backoffBaseMs = opts.backoffBaseMs ?? 1000;
     this.backoffCapMs = opts.backoffCapMs ?? 30_000;
@@ -76,6 +99,11 @@ export class Generect {
           signal: AbortSignal.timeout(this.timeoutMs),
         });
       } catch (e) {
+        // A timeout is never retried. The request was sent, the API may be
+        // finishing it right now, and a billable operation is charged on
+        // completion — so a retry here buys the same answer a second time.
+        // Connection-level failures still retry: those never reached us.
+        if (isTimeout(e)) throw new RequestTimeoutError(this.timeoutMs);
         if (attempt >= this.maxRetries) throw e;
         await this.sleep(attempt, null);
         continue;

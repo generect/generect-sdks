@@ -66,6 +66,24 @@ class JobTimeoutError(GenerectError):
     """A bulk job did not finish within ``wait_timeout`` seconds."""
 
 
+class RequestTimeoutError(GenerectError):
+    """The client stopped waiting; the API did not necessarily stop working.
+
+    Raised instead of retrying. The API keeps a request for up to 20 minutes and
+    charges a billable operation when it completes, whether or not the caller is
+    still listening — so sending it again after a timeout buys the same answer a
+    second time.
+    """
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        super().__init__(
+            f"The request exceeded the client timeout of {timeout:g}s. The API may still "
+            "finish it, and a billable operation is charged when it completes — check your "
+            "usage before sending it again, or raise `timeout`."
+        )
+
+
 ERROR_BY_STATUS = {
     400: BadRequestError,
     401: AuthenticationError,

@@ -112,3 +112,76 @@ def test_400_insufficient_funds_maps_to_insufficient_balance():
     g = make_client(handler)
     with pytest.raises(InsufficientBalanceError):
         g.email.find(lead_id="abc")
+
+
+# ── Timeouts (2026-09-19) ────────────────────────────────────────────────
+#
+# The old default gave up after 300s while the API keeps a request for up to
+# 1200s, and every transport failure — including that timeout — was retried.
+# Both halves cost money: /preview/leads/ has run p95 576s, so the client
+# abandoned calls the API went on to finish and bill, then sent them again.
+
+
+def test_waits_as_long_as_the_api_is_willing_to_work():
+    from generect import DEFAULT_TIMEOUT
+
+    assert DEFAULT_TIMEOUT == 1200.0
+
+
+def test_a_billable_request_is_not_sent_again_after_giving_up_on_it():
+    from generect import RequestTimeoutError
+
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    g = make_client(handler)
+    with pytest.raises(RequestTimeoutError) as excinfo:
+        g.search.realtime_leads(job_titles=["cto"])
+
+    assert calls["n"] == 1
+    assert "charged when it completes" in str(excinfo.value)
+
+
+def test_a_connection_that_never_reached_the_api_is_retried():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json={"data": [{"id": "x"}]})
+
+    g = make_client(handler)
+    resp = g.search.database_leads(job_titles=["cto"])
+    assert calls["n"] == 2
+    assert resp.get("data")
+
+
+def test_tells_the_api_which_client_it_is():
+    from generect import __version__
+
+    seen = {}
+
+    def handler(request):
+        seen["client"] = request.headers.get("X-Generect-Client")
+        seen["ua"] = request.headers.get("User-Agent")
+        return httpx.Response(200, json={"data": []})
+
+    g = make_client(handler)
+    g.search.database_leads(job_titles=["cto"])
+    assert seen["client"] == f"generect-python/{__version__}"
+    assert seen["ua"] == seen["client"]
+
+
+def test_version_matches_pyproject_so_the_user_agent_cannot_go_stale():
+    import tomllib
+    from pathlib import Path
+
+    from generect import __version__
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    declared = tomllib.loads(pyproject.read_text())["project"]["version"]
+    assert __version__ == declared

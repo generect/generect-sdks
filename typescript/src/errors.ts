@@ -30,6 +30,24 @@ export class JobFailedError extends GenerectError {
 }
 export class JobTimeoutError extends GenerectError {}
 
+/** The client gave up waiting; the API did not necessarily stop working.
+ *
+ * Raised instead of retrying, because a retry after a timeout is how one
+ * answer gets paid for twice: the API keeps a request for up to 20 minutes,
+ * and a billable operation that completes server-side is billed whether or not
+ * anyone was still listening.
+ */
+export class RequestTimeoutError extends GenerectError {
+  constructor(public timeoutMs: number) {
+    super(
+      `The request exceeded the client timeout of ${Math.round(timeoutMs / 1000)}s. ` +
+        `The API may still finish it, and a billable operation is charged when it completes — ` +
+        `check your usage before sending it again, or raise \`timeoutMs\`.`,
+    );
+    this.name = "RequestTimeoutError";
+  }
+}
+
 const INSUFFICIENT_FUNDS_MARKER = "insufficient funds";
 
 export function errorFor(status: number, detail: unknown, body: Record<string, unknown>): APIError {
