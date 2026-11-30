@@ -50,7 +50,13 @@ class RateLimitError(APIError):
 
 
 class ServerError(APIError):
-    """5xx — transient server failure; retried automatically before raising."""
+    """5xx — server or gateway failure.
+
+    Retried automatically before raising when a retry cannot charge twice: 503
+    for every request, any 5xx for a GET. A POST that got 500, 502 or 504 is not
+    sent again, because the API may have started (and may still finish and
+    charge) the work; check your usage before sending it again.
+    """
 
 
 class JobFailedError(GenerectError):
@@ -64,6 +70,40 @@ class JobFailedError(GenerectError):
 
 class JobTimeoutError(GenerectError):
     """A bulk job did not finish within ``wait_timeout`` seconds."""
+
+
+class RequestTimeoutError(GenerectError):
+    """The client stopped waiting; the API did not necessarily stop working.
+
+    Raised instead of retrying. The API keeps a request for up to 20 minutes and
+    charges a billable operation when it completes, whether or not the caller is
+    still listening — so sending it again after a timeout buys the same answer a
+    second time.
+    """
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        super().__init__(
+            f"The request exceeded the client timeout of {timeout:g}s. The API may still "
+            "finish it, and a billable operation is charged when it completes — check your "
+            "usage before sending it again, or raise `timeout`."
+        )
+
+
+class ResponseLostError(GenerectError):
+    """The connection broke after a billable request may have reached the API.
+
+    Raised instead of retrying: the API may be finishing the request, and a
+    billable operation is charged when it completes, so sending it again could
+    buy the same answer twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The connection broke after the request was sent, so it is unknown whether the "
+            "API is finishing it. A billable operation is charged when it completes — check "
+            "your usage before sending it again."
+        )
 
 
 ERROR_BY_STATUS = {

@@ -22,9 +22,29 @@ from typing import Any, Optional
 
 import httpx
 
-from .errors import JobFailedError, JobTimeoutError, error_for
+from ._version import __version__
+from .errors import JobFailedError, JobTimeoutError, RequestTimeoutError, ResponseLostError, error_for
 
 DEFAULT_BASE_URL = "https://api.generect.com/api/v1"
+
+#: Whole-request timeout, seconds.
+#:
+#: Matched to how long the API itself will keep a request (its workers time out
+#: at 1200s). Giving up earlier does not save money, it spends it: a billable
+#: operation that finishes server-side is charged whether or not the caller is
+#: still listening, and ``/preview/leads/`` alone has run p95 576s with a
+#: measured worst case of 819s. The old 300s default abandoned those calls and
+#: paid for them anyway.
+DEFAULT_TIMEOUT = 1200.0
+
+#: What we call ourselves to the API — see ``X-Generect-Client``.
+_CLIENT_ID = f"generect-python/{__version__}"
+
+#: Methods that never start billable work, so sending one again costs nothing.
+_SAFE_TO_RESEND = frozenset({"GET", "HEAD", "OPTIONS"})
+#: Answers that mean the API did not do the work: rate limited, or unavailable.
+#: Every method may be retried on these.
+_RETRY_ANY_METHOD = frozenset({429, 503})
 _TERMINAL_OK = "completed"
 _TERMINAL_FAIL = ("error", "failed")
 
@@ -66,7 +86,7 @@ class Generect:
         api_key: Optional[str] = None,
         *,
         base_url: str = DEFAULT_BASE_URL,
-        timeout: float = 300.0,
+        timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = 3,
         backoff_base: float = 1.0,
         backoff_cap: float = 30.0,
@@ -75,6 +95,7 @@ class Generect:
         api_key = api_key or os.environ.get("GENERECT_API_KEY")
         if not api_key:
             raise ValueError("api_key is required (or set GENERECT_API_KEY)")
+        self._timeout = timeout
         self._max_retries = max_retries
         self._backoff_base = backoff_base
         self._backoff_cap = backoff_cap
@@ -83,7 +104,11 @@ class Generect:
             timeout=httpx.Timeout(timeout, connect=10.0),
             headers={
                 "Authorization": f"Token {api_key}",
-                "User-Agent": "generect-python/0.1.1",
+                "User-Agent": _CLIENT_ID,
+                # Which of Generect's own clients this is, so a charge in the
+                # ledger can be attributed to the SDK rather than to raw API
+                # traffic.
+                "X-Generect-Client": _CLIENT_ID,
             },
             transport=transport,
         )
@@ -111,11 +136,35 @@ class Generect:
         """Escape hatch: call any endpoint. ``path`` must end with ``/``."""
         if json is not None:
             json = {k: v for k, v in json.items() if v is not None}
+        # A POST starts billable work the moment it reaches the API, and the
+        # API charges it when it completes, whoever is still listening. So it is
+        # sent again only when it provably did not reach the API (or the API
+        # said it did no work); a GET can always be sent again.
+        resend_safe = method.upper() in _SAFE_TO_RESEND
         attempt = 0
         while True:
             try:
                 resp = self._http.request(method, path, json=json, params=params)
-            except httpx.TransportError:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                # Never reached the API (no connection, or none free in the
+                # pool): nothing was done and nothing was charged, so trying
+                # again is free.
+                if attempt >= self._max_retries:
+                    raise
+                self._sleep(attempt, None)
+                attempt += 1
+                continue
+            except httpx.TimeoutException as exc:
+                # We stopped listening, but the request was sent and the API may
+                # be finishing it now. Retrying would buy the same answer twice.
+                raise RequestTimeoutError(self._timeout) from exc
+            except httpx.TransportError as exc:
+                # The connection broke after the request may have gone out
+                # (reset, server closed it, a proxy gave up). For a POST nobody
+                # can tell whether the API is doing the work, so it is not sent
+                # a second time.
+                if not resend_safe:
+                    raise ResponseLostError() from exc
                 if attempt >= self._max_retries:
                     raise
                 self._sleep(attempt, None)
@@ -127,7 +176,11 @@ class Generect:
                 except ValueError:
                     body = {}
                 return ApiResponse(body if isinstance(body, dict) else {"data": body})
-            retryable = resp.status_code == 429 or resp.status_code >= 500
+            # 500/502/504 on a POST can come after the work started (a gateway
+            # timing out on a long request is a 504 while the API keeps going),
+            # so only 429 and 503 are retried for every method.
+            retryable = resp.status_code in _RETRY_ANY_METHOD or (
+                resend_safe and resp.status_code >= 500)
             if retryable and attempt < self._max_retries:
                 self._sleep(attempt, resp.headers.get("Retry-After"))
                 attempt += 1

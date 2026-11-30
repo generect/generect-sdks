@@ -19,7 +19,13 @@ job = g.enrich.database_leads_bulk(items=[{"linkedin_url": u} for u in urls])  #
 done = g.enrich.wait_leads_bulk(job.job_id)          # polls until completed / error
 ```
 
-- Automatic retries with exponential backoff on `429`/`5xx` (configurable `max_retries`).
+- Retries with exponential backoff (configurable `max_retries`), only where a retry cannot charge twice:
+  - a connection that never reached the API;
+  - `429` and `503`;
+  - any `5xx` or a broken connection on a `GET`.
+
+  A billable `POST` that timed out, lost its connection after sending, or got `500`/`502`/`504` raises `RequestTimeoutError`, `ResponseLostError` or `ServerError` instead. The API may still finish it and charge it.
+- Default timeout 1200 s (`DEFAULT_TIMEOUT`), the API's own limit.
 - Typed errors: `InsufficientBalanceError` (402), `RateLimitError` (429), `AuthenticationError` (401)…
 - Every response exposes its real USD cost: `resp.amount_charged`.
 - Any endpoint, even future ones: `g.request("POST", "/search/database/leads/", json={...})`.
