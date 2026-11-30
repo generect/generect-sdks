@@ -4,6 +4,6 @@ export {
   GenerectError, APIError, BadRequestError, AuthenticationError,
   InsufficientBalanceError, ForbiddenError, NotFoundError,
   RateLimitError, ServerError, JobFailedError, JobTimeoutError,
-  RequestTimeoutError,
+  RequestTimeoutError, ResponseLostError,
 } from "./errors.js";
 export type { paths, components, operations } from "./generated/types.js";

@@ -5,4 +5,4 @@ fails if it disagrees with pyproject.toml — which is what let the User-Agent g
 on claiming 0.1.1 after the package moved.
 """
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"

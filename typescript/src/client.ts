@@ -7,7 +7,7 @@
  * - Every response exposes its real USD cost via `meta.amount_charged`.
  */
 
-import { errorFor, JobFailedError, JobTimeoutError, RequestTimeoutError } from "./errors.js";
+import { errorFor, JobFailedError, JobTimeoutError, RequestTimeoutError, ResponseLostError } from "./errors.js";
 import { CLIENT_ID } from "./version.js";
 
 export const DEFAULT_BASE_URL = "https://api.generect.com/api/v1";
@@ -55,6 +55,24 @@ function isTimeout(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { name?: string }).name === "TimeoutError";
 }
 
+/** Methods that never start billable work, so sending one again costs nothing. */
+const SAFE_TO_RESEND = new Set(["GET", "HEAD", "OPTIONS"]);
+/** Answers that mean the API did not do the work (rate limited, unavailable):
+ *  every method may be retried on these. */
+const RETRY_ANY_METHOD = new Set([429, 503]);
+/** Socket errors that happen before a request is sent: name resolution, a
+ *  refused connection, a connection that could not be opened in time. */
+const NEVER_SENT_CODES = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+/** Node's fetch reports "fetch failed" and puts the socket error on `cause`. */
+function neverSent(e: unknown): boolean {
+  const err = e as { code?: unknown; cause?: { code?: unknown } } | null;
+  const code = err?.cause?.code ?? err?.code;
+  return typeof code === "string" && NEVER_SENT_CODES.has(code);
+}
+
 export class Generect {
   private baseUrl: string;
   private headers: Record<string, string>;
@@ -89,6 +107,11 @@ export class Generect {
       json === undefined
         ? undefined
         : JSON.stringify(Object.fromEntries(Object.entries(json).filter(([, v]) => v !== undefined && v !== null)));
+    // A POST starts billable work the moment it reaches the API, and the API
+    // charges it when it completes, whoever is still listening. So it is sent
+    // again only when it provably did not reach the API (or the API said it did
+    // no work); a GET can always be sent again.
+    const resendSafe = SAFE_TO_RESEND.has(method.toUpperCase());
     for (let attempt = 0; ; attempt++) {
       let resp: Response;
       try {
@@ -102,8 +125,12 @@ export class Generect {
         // A timeout is never retried. The request was sent, the API may be
         // finishing it right now, and a billable operation is charged on
         // completion — so a retry here buys the same answer a second time.
-        // Connection-level failures still retry: those never reached us.
         if (isTimeout(e)) throw new RequestTimeoutError(this.timeoutMs);
+        // Any other network failure is retried for a POST only when the request
+        // never left (DNS, refused, connect timeout). A reset or a closed socket
+        // can come after the API got it, and then nobody knows whether it is
+        // doing the work.
+        if (!resendSafe && !neverSent(e)) throw new ResponseLostError(e);
         if (attempt >= this.maxRetries) throw e;
         await this.sleep(attempt, null);
         continue;
@@ -112,7 +139,10 @@ export class Generect {
         const parsed = (await resp.json().catch(() => ({}))) as unknown;
         return (typeof parsed === "object" && parsed !== null ? parsed : { data: parsed }) as ApiResponse<T>;
       }
-      const retryable = resp.status === 429 || resp.status >= 500;
+      // 500/502/504 on a POST can come after the work started (a gateway timing
+      // out on a long request is a 504 while the API keeps going), so only 429
+      // and 503 are retried for every method.
+      const retryable = RETRY_ANY_METHOD.has(resp.status) || (resendSafe && resp.status >= 500);
       if (retryable && attempt < this.maxRetries) {
         await this.sleep(attempt, resp.headers.get("Retry-After"));
         continue;

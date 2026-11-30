@@ -12,6 +12,7 @@ from .errors import (
     NotFoundError,
     RateLimitError,
     RequestTimeoutError,
+    ResponseLostError,
     ServerError,
 )
 
@@ -20,5 +21,6 @@ __all__ = [
     "Generect", "ApiResponse", "GenerectError", "APIError", "BadRequestError",
     "AuthenticationError", "InsufficientBalanceError", "ForbiddenError",
     "NotFoundError", "RateLimitError", "ServerError", "JobFailedError",
-    "JobTimeoutError", "RequestTimeoutError", "DEFAULT_TIMEOUT", "__version__",
+    "JobTimeoutError", "RequestTimeoutError", "ResponseLostError", "DEFAULT_TIMEOUT",
+    "__version__",
 ]

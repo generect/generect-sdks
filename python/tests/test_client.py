@@ -177,11 +177,105 @@ def test_tells_the_api_which_client_it_is():
 
 
 def test_version_matches_pyproject_so_the_user_agent_cannot_go_stale():
-    import tomllib
+    # Read without tomllib: it only exists from Python 3.11, the package
+    # supports 3.9.
+    import re
     from pathlib import Path
 
     from generect import __version__
 
-    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    declared = tomllib.loads(pyproject.read_text())["project"]["version"]
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    project = pyproject.split("[project]", 1)[1].split("\n[", 1)[0]
+    declared = re.search(r'^version\s*=\s*"([^"]+)"', project, re.M).group(1)
     assert __version__ == declared
+
+
+# ── Only a retry that cannot charge twice (PRO-2246, 2026-11-30) ─────────
+#
+# A POST starts billable work the moment it reaches the API. The timeout fix
+# above stopped one way of paying twice; a connection that breaks after the
+# request went out, and a 500/502/504 from the API or its gateway, still sent
+# the same POST up to 4 times. Now a POST is sent again only when it provably
+# did not reach the API, or the API said it did nothing (429, 503).
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError])
+def test_a_post_is_not_sent_again_when_the_connection_breaks_after_sending(error):
+    from generect import ResponseLostError
+
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        raise error("connection broke", request=request)
+
+    g = make_client(handler)
+    with pytest.raises(ResponseLostError) as excinfo:
+        g.search.realtime_leads(job_titles=["cto"])
+    assert calls["n"] == 1
+    assert "charged when it completes" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_a_post_is_not_sent_again_after_a_server_or_gateway_error(status):
+    from generect import ServerError
+
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(status, json={"status": "error", "status_code": status, "detail": "x"})
+
+    g = make_client(handler)
+    with pytest.raises(ServerError) as excinfo:
+        g.email.find(lead_id="abc")
+    assert calls["n"] == 1
+    assert excinfo.value.status_code == status
+
+
+def test_a_post_is_retried_when_the_api_says_it_is_unavailable():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, json={"status": "error", "status_code": 503, "detail": "x"})
+        return httpx.Response(200, json={"data": [{"id": "x"}]})
+
+    g = make_client(handler)
+    resp = g.search.realtime_leads(job_titles=["cto"])
+    assert calls["n"] == 2
+    assert resp.get("data")
+
+
+def test_a_request_with_no_free_connection_is_retried():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.PoolTimeout("no free connection", request=request)
+        return httpx.Response(200, json={"data": []})
+
+    g = make_client(handler)
+    g.search.realtime_leads(job_titles=["cto"])
+    assert calls["n"] == 2
+
+
+def test_a_get_is_retried_after_a_gateway_error_and_a_broken_connection():
+    calls = {"n": 0}
+
+    def handler(request):
+        assert request.method == "GET"
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(502)
+        if calls["n"] == 2:
+            raise httpx.ReadError("reset", request=request)
+        return httpx.Response(200, json={"data": [{"valid_email": "a@b.co"}],
+                                         "meta": {"status": "completed"}})
+
+    g = make_client(handler)
+    resp = g.email.wait_find_bulk("j1", wait_timeout=5, poll_interval=0.0)
+    assert calls["n"] == 3
+    assert resp.status == "completed"

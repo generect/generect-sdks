@@ -7,11 +7,15 @@ on:
 jobs:
   python:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # the oldest version the package declares, and a current one
+        python-version: ["3.9", "3.12"]
     defaults: { run: { working-directory: python } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with: { python-version: "${{ matrix.python-version }}" }
       - run: pip install -e .[dev]
       - run: pytest -q
 
