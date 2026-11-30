@@ -8,14 +8,16 @@ jobs:
   python:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        # the oldest version the package declares, and a current one
+        # the oldest version the package declares (requires-python), and a
+        # current one. In the official image: setup-python no longer ships 3.9
+        # for the current Ubuntu runner.
         python-version: ["3.9", "3.12"]
+    container: python:${{ matrix.python-version }}-slim
     defaults: { run: { working-directory: python } }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "${{ matrix.python-version }}" }
       - run: pip install -e .[dev]
       - run: pytest -q
 
