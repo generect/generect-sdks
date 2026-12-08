@@ -20,7 +20,10 @@ export class InsufficientBalanceError extends APIError {} // 402
 export class ForbiddenError extends APIError {}        // 403
 export class NotFoundError extends APIError {}         // 404
 export class RateLimitError extends APIError {}        // 429 — retried automatically first
-export class ServerError extends APIError {}           // 5xx — retried automatically first
+/** 5xx. Retried first when a retry cannot charge twice: 503 for every request,
+ *  any 5xx for a GET. A POST that got 500, 502 or 504 is not sent again: the API
+ *  may have started (and may still finish and charge) the work. */
+export class ServerError extends APIError {}
 
 export class JobFailedError extends GenerectError {
   constructor(public jobId: string, public body: Record<string, unknown> = {}) {
@@ -29,6 +32,41 @@ export class JobFailedError extends GenerectError {
   }
 }
 export class JobTimeoutError extends GenerectError {}
+
+/** The client gave up waiting; the API did not necessarily stop working.
+ *
+ * Raised instead of retrying, because a retry after a timeout is how one
+ * answer gets paid for twice: the API keeps a request for up to 20 minutes,
+ * and a billable operation that completes server-side is billed whether or not
+ * anyone was still listening.
+ */
+export class RequestTimeoutError extends GenerectError {
+  constructor(public timeoutMs: number) {
+    super(
+      `The request exceeded the client timeout of ${Math.round(timeoutMs / 1000)}s. ` +
+        `The API may still finish it, and a billable operation is charged when it completes — ` +
+        `check your usage before sending it again, or raise \`timeoutMs\`.`,
+    );
+    this.name = "RequestTimeoutError";
+  }
+}
+
+/** The connection broke after a billable request may have reached the API.
+ *
+ * Raised instead of retrying: the API may be finishing the request, and a
+ * billable operation is charged when it completes, so sending it again could
+ * buy the same answer twice. `original` is the network error.
+ */
+export class ResponseLostError extends GenerectError {
+  constructor(public original?: unknown) {
+    super(
+      "The connection broke after the request was sent, so it is unknown whether the API is " +
+        "finishing it. A billable operation is charged when it completes — check your usage " +
+        "before sending it again.",
+    );
+    this.name = "ResponseLostError";
+  }
+}
 
 const INSUFFICIENT_FUNDS_MARKER = "insufficient funds";
 

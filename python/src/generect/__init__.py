@@ -1,4 +1,5 @@
-from .client import ApiResponse, Generect
+from ._version import __version__
+from .client import DEFAULT_TIMEOUT, ApiResponse, Generect
 from .errors import (
     APIError,
     AuthenticationError,
@@ -10,13 +11,16 @@ from .errors import (
     JobTimeoutError,
     NotFoundError,
     RateLimitError,
+    RequestTimeoutError,
+    ResponseLostError,
     ServerError,
 )
 
-__version__ = "0.1.1"
+
 __all__ = [
     "Generect", "ApiResponse", "GenerectError", "APIError", "BadRequestError",
     "AuthenticationError", "InsufficientBalanceError", "ForbiddenError",
     "NotFoundError", "RateLimitError", "ServerError", "JobFailedError",
-    "JobTimeoutError", "__version__",
+    "JobTimeoutError", "RequestTimeoutError", "ResponseLostError", "DEFAULT_TIMEOUT",
+    "__version__",
 ]
