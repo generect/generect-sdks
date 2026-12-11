@@ -119,19 +119,35 @@ jobs:
           exit 1
 
   npm:
-    # Needs repo secret NPM_TOKEN: an npm token with publish rights for the
-    # @generect scope.
+    # npm Trusted Publishing (OIDC), no secret: the trusted publisher on
+    # npmjs.com (@generect/sdk -> Settings -> Trusted publishing) names owner
+    # generect, repo generect-sdks, workflow publish.yml, no environment, with
+    # «npm publish» allowed. Keep this file's name.
+    # Why not a token: npm write tokens live at most 90 days since Oct 2025 (the
+    # NPM_TOKEN stored 08.07.2026 answered 401 on 11.12), and npm ends publishing
+    # with granular tokens in January 2027. NPM_TOKEN is still used while it
+    # works, so a fresh token is a stopgap until then.
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/js-v')
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the js-v tag
+      id-token: write # npm trusted publishing (OIDC)
     defaults: { run: { working-directory: typescript } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # OIDC publishing needs Node 22.14+ and npm 11.5.1+ (next step).
+          # 22, not 24: the tests below were last run on Node 22.
+          node-version: 22
           registry-url: "https://registry.npmjs.org"
+
+      - name: npm 11.5.1 or later (trusted publishing)
+        run: |
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"; then
+            npm install -g npm@^11.5.1
+          fi
+          npm --version
 
       - name: Version this commit declares, and whether npm has it
         id: v
@@ -152,22 +168,20 @@ jobs:
                  exit 1 ;;
           esac
 
-      - name: Check the publish token works
-        # Before the build, so a dead token reads as a dead token and not as
-        # npm's 404 «not found» on publish.
+      - name: Which credential publishes
+        # A token npm rejects is left out, so npm publishes through OIDC only
+        # (npm tries OIDC first and falls back to a token).
+        id: cred
         if: steps.v.outputs.skip != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::Secret NPM_TOKEN is not set. Store an npm token with publish rights for @generect as NPM_TOKEN."
-            exit 1
+          if [ -n "$NODE_AUTH_TOKEN" ] && WHO=$(npm whoami 2>&1); then
+            echo "NPM_TOKEN works (as $WHO); npm still tries trusted publishing first."
+            echo "token=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::NPM_TOKEN is missing or rejected by npm; publishing through npm trusted publishing (OIDC) only."
           fi
-          if ! WHO=$(npm whoami 2>&1); then
-            echo "::error::npm rejects NPM_TOKEN (expired or revoked?): $WHO. Create a new token with publish rights for @generect and replace the repo secret."
-            exit 1
-          fi
-          echo "publishing as $WHO"
 
       - if: steps.v.outputs.skip != 'true'
         run: npm ci
@@ -181,8 +195,12 @@ jobs:
       - name: Publish
         if: steps.v.outputs.skip != 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+          NODE_AUTH_TOKEN: ${{ steps.cred.outputs.token == 'ok' && secrets.NPM_TOKEN || '' }}
+        run: |
+          if ! npm publish --access public; then
+            echo "::error::npm refused the publish. With no working NPM_TOKEN, npm needs a trusted publisher: npmjs.com -> @generect/sdk -> Settings -> Trusted publishing -> GitHub Actions: generect / generect-sdks / publish.yml, no environment, allowed action «npm publish» ticked."
+            exit 1
+          fi
 
       - name: Tag js-v${{ steps.v.outputs.version }}
         # Only the commit this run published, and not on a tag push (the tag exists).

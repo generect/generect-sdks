@@ -34,5 +34,5 @@ jobs:
       - run: npm run build
 
   # Publishing lives in publish.yml: a version bump merged to main publishes
-  # python/ to PyPI (Trusted Publishing) and typescript/ to npm (NPM_TOKEN),
+  # python/ to PyPI and typescript/ to npm (both through Trusted Publishing),
   # then tags py-v<version> / js-v<version>.
