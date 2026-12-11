@@ -1,44 +1,215 @@
 name: Publish
+
+# A version bump merged to main is the release. This job publishes it to PyPI
+# and npm and then tags it `py-v<version>` / `js-v<version>`.
+#
+# Why: publishing used to start only from a tag pushed by hand. 0.1.0 and 0.1.1
+# were tagged seconds after their merges. 0.2.0 (PR #3, PRO-2246) was merged on
+# 2026-12-08 through the GitHub UI and nobody pushed the tags, so PyPI and npm
+# kept serving 0.1.1, which can send one billable POST up to 4 times.
+# generect_mcp's publish-npm.yml already works this way.
+#
+# Each package is checked on its own: a version that is already on its registry
+# is skipped, so a re-run, a manual tag or a merge that bumps only one SDK is a
+# no-op for the other. Pushing a `py-v*` / `js-v*` tag by hand still publishes
+# (it must match the version the tagged commit declares).
+
 on:
   push:
+    branches: [main]
+    # GitHub does not apply path filters to tag pushes, so tags always run.
     tags: ["py-v*", "js-v*"]
+    # Also this workflow file: merging a change here publishes whatever main
+    # already declares instead of waiting for the next bump.
+    paths:
+      - python/pyproject.toml
+      - typescript/package.json
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One publish at a time: a second run then finds the version already out.
+  group: publish
+  cancel-in-progress: false
 
 jobs:
   pypi:
-    # PyPI Trusted Publishing (OIDC) — no token/secret needed.
-    # One-time setup on pypi.org: Add pending publisher for project "generect"
-    # -> owner: generect, repo: generect-sdks, workflow: publish.yml
-    if: startsWith(github.ref_name, 'py-v')
+    # PyPI Trusted Publishing (OIDC), no token or secret. The publisher on
+    # pypi.org is bound to owner generect, repo generect-sdks, workflow
+    # publish.yml: keep this file's name.
+    # main (push or a manual run) or a py-v tag; never a manual run on a branch.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/py-v')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
-      contents: read
+      contents: write # create the py-v tag
+    defaults: { run: { working-directory: python } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install build && python -m build
-        working-directory: python
-      - uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Version this commit declares, and whether PyPI has it
+        id: v
+        run: |
+          VERSION=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "py-v$VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but python/pyproject.toml declares $VERSION."
+            exit 1
+          fi
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/generect/$VERSION/json")
+          case "$CODE" in
+            200) echo "::notice::generect $VERSION is already on PyPI, nothing to publish."
+                 echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "generect $VERSION is not on PyPI yet: publishing." ;;
+            *)   echo "::error::PyPI answered HTTP $CODE for generect $VERSION; not publishing blind."
+                 exit 1 ;;
+          esac
+
+      - name: Test
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          pip install -e .[dev]
+          pytest -q
+
+      - name: Build
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          pip install build
+          python -m build
+
+      - name: Publish
+        if: steps.v.outputs.skip != 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: python/dist
 
+      - name: Tag py-v${{ steps.v.outputs.version }}
+        # Created with the workflow token, which by design does not start this
+        # workflow again for the new tag.
+        # Only the commit this run published, and not on a tag push (the tag exists).
+        if: steps.v.outputs.skip != 'true' && github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: py-v${{ steps.v.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "$TAG already exists"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+            echo "tagged $TAG at $GITHUB_SHA"
+          fi
+
+      - name: Verify PyPI now serves this version as latest
+        if: steps.v.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          for i in $(seq 1 60); do
+            LATEST=$(curl -fsS -H 'Cache-Control: no-cache' "https://pypi.org/pypi/generect/json?t=$(date +%s%N)" \
+              | python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])' || echo none)
+            [ "$LATEST" = "$VERSION" ] && echo "PyPI latest = $VERSION" && exit 0
+            sleep 10
+          done
+          echo "::error::PyPI still serves $LATEST, expected $VERSION"
+          exit 1
+
   npm:
-    # Needs repo secret NPM_TOKEN (automation token with publish rights
-    # for the @generect org on npmjs.com).
-    if: startsWith(github.ref_name, 'js-v')
+    # Needs repo secret NPM_TOKEN: an npm token with publish rights for the
+    # @generect scope.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/js-v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the js-v tag
+    defaults: { run: { working-directory: typescript } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           registry-url: "https://registry.npmjs.org"
-      - run: npm ci
-        working-directory: typescript
-      - run: npm run build
-        working-directory: typescript
-      - run: npm publish --access public
-        working-directory: typescript
+
+      - name: Version this commit declares, and whether npm has it
+        id: v
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          NAME=$(node -p "require('./package.json').name")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "js-v$VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but typescript/package.json declares $VERSION."
+            exit 1
+          fi
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/${NAME/\//%2F}/$VERSION")
+          case "$CODE" in
+            200) echo "::notice::$NAME@$VERSION is already on npm, nothing to publish."
+                 echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "$NAME@$VERSION is not on npm yet: publishing." ;;
+            *)   echo "::error::npm answered HTTP $CODE for $NAME@$VERSION; not publishing blind."
+                 exit 1 ;;
+          esac
+
+      - name: Check the publish token works
+        # Before the build, so a dead token reads as a dead token and not as
+        # npm's 404 «not found» on publish.
+        if: steps.v.outputs.skip != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::Secret NPM_TOKEN is not set. Store an npm token with publish rights for @generect as NPM_TOKEN."
+            exit 1
+          fi
+          if ! WHO=$(npm whoami 2>&1); then
+            echo "::error::npm rejects NPM_TOKEN (expired or revoked?): $WHO. Create a new token with publish rights for @generect and replace the repo secret."
+            exit 1
+          fi
+          echo "publishing as $WHO"
+
+      - if: steps.v.outputs.skip != 'true'
+        run: npm ci
+      - if: steps.v.outputs.skip != 'true'
+        run: npx tsc --noEmit
+      - if: steps.v.outputs.skip != 'true'
+        run: npx vitest run
+      - if: steps.v.outputs.skip != 'true'
+        run: npm run build
+
+      - name: Publish
+        if: steps.v.outputs.skip != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+
+      - name: Tag js-v${{ steps.v.outputs.version }}
+        # Only the commit this run published, and not on a tag push (the tag exists).
+        if: steps.v.outputs.skip != 'true' && github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: js-v${{ steps.v.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "$TAG already exists"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+            echo "tagged $TAG at $GITHUB_SHA"
+          fi
+
+      - name: Verify npm now serves this version as latest
+        # npm can take minutes to serve a fresh publish (generect_mcp saw 4m09s
+        # on 2026-10-06), and `npm view` reads a cached packument.
+        if: steps.v.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          for i in $(seq 1 90); do
+            LATEST=$(curl -fsS -H 'Cache-Control: no-cache' "https://registry.npmjs.org/@generect%2Fsdk?t=$(date +%s%N)" \
+              | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)["dist-tags"].latest))' || echo none)
+            [ "$LATEST" = "$VERSION" ] && echo "npm latest = $VERSION" && exit 0
+            sleep 10
+          done
+          echo "::error::npm still serves $LATEST, expected $VERSION"
+          exit 1
