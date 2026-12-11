@@ -23,16 +23,21 @@ jobs:
 
   typescript:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20: an older supported Node; 24: the Node publish.yml builds with.
+        node-version: [20, 24]
     defaults: { run: { working-directory: typescript } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: "${{ matrix.node-version }}" }
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run
       - run: npm run build
 
   # Publishing lives in publish.yml: a version bump merged to main publishes
-  # python/ to PyPI (Trusted Publishing) and typescript/ to npm (NPM_TOKEN),
+  # python/ to PyPI and typescript/ to npm (both through Trusted Publishing),
   # then tags py-v<version> / js-v<version>.
