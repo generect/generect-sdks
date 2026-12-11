@@ -33,6 +33,6 @@ jobs:
       - run: npx vitest run
       - run: npm run build
 
-  # Publishing (enable once org credentials are added as repo secrets):
-  #   PYPI_API_TOKEN  -> publish python/ on tag py-v*
-  #   NPM_TOKEN       -> publish typescript/ on tag js-v*
+  # Publishing lives in publish.yml: a version bump merged to main publishes
+  # python/ to PyPI (Trusted Publishing) and typescript/ to npm (NPM_TOKEN),
+  # then tags py-v<version> / js-v<version>.
