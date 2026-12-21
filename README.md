@@ -1,6 +1,6 @@
 # Generect SDKs
 
-Official client libraries for the [Generect Live API](https://docs.generect.com).
+Official client libraries for the [Generect Live API](https://docs.generect.com): search and enrich companies, find a work email from a first name, a last name and a company domain, and verify emails.
 
 | Language | Package | Directory |
 | --- | --- | --- |
